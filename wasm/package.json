@@ -1,9 +1,12 @@
 {
   "name": "cap-wasm-build",
   "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "build": "bun build.js",
-    "test": "bun test"
+    "build": "node build.js",
+    "test": "node --test"
   },
   "dependencies": {
     "terser": "^5.43.1"
