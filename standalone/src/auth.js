@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import bcryptjs from "bcryptjs";
 import { Elysia } from "elysia";
 import { db } from "./db.js";
 import valkeyRateLimit from "./ratelimit.js";
@@ -25,9 +26,9 @@ export const auth = new Elysia({
   .post("/login", async ({ body, set, cookie }) => {
     const { admin_key } = body;
 
-    const hash = (v) => new Bun.CryptoHasher("sha256").update(v).digest();
+    const hash = (v) => createHash("sha256").update(v).digest();
 
-    if (!crypto.timingSafeEqual(hash(admin_key), hash(ADMIN_KEY))) {
+    if (!timingSafeEqual(hash(admin_key), hash(ADMIN_KEY))) {
       set.status = 401;
       return { success: false };
     }
@@ -36,7 +37,7 @@ export const auth = new Elysia({
     const expires = Date.now() + 30 * 24 * 60 * 60 * 1000; // 30 days
     const created = Date.now();
 
-    const hashedToken = await Bun.password.hash(session_token);
+    const hashedToken = await bcryptjs.hash(session_token, 12);
     const ttlSeconds = Math.ceil((expires - Date.now()) / 1000);
 
     await db.set(
@@ -86,7 +87,7 @@ export const authBeforeHandle = async (ctx) => {
       };
     }
 
-    if (!(await Bun.password.verify(token, tokenHash))) {
+    if (!(await bcryptjs.compare(token, tokenHash))) {
       set.status = 401;
       return { success: false, error: "Unauthorized. Invalid bot token." };
     }
@@ -139,7 +140,7 @@ export const authBeforeHandle = async (ctx) => {
     };
   }
 
-  if (!(await Bun.password.verify(token, hash))) {
+  if (!(await bcryptjs.compare(token, hash))) {
     set.status = 401;
     return {
       success: false,
