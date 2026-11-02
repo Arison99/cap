@@ -1,4 +1,7 @@
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
 import { transform } from "lightningcss";
 import { chromium } from "playwright";
 import { minify } from "terser";
@@ -94,29 +97,28 @@ console.time("test");
 const browser = await chromium.launch({ headless: false });
 const page = await browser.newPage();
 
-const server = Bun.serve({
-  port: 3007,
-  routes: {
-    "/": () => {
-      return new Response(Bun.file("./test.html"));
-    },
-    "/widget.js": () => {
-      return new Response(Bun.file("./src/cap.min.js"), {
-        headers: {
-          "Content-Type": "application/javascript",
-        },
-      });
-    },
-    "/failed": () => {
+let serverInstance;
+const server = createServer(async (req, res) => {
+  const { url } = req;
+  
+  try {
+    if (url === "/") {
+      const html = await fs.readFile("./test.html", "utf-8");
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(html);
+    } else if (url === "/widget.js") {
+      const js = await fs.readFile("./src/cap.min.js", "utf-8");
+      res.writeHead(200, { "Content-Type": "application/javascript" });
+      res.end(js);
+    } else if (url === "/failed") {
       console.error("test failed, quitting");
       process.exit(1);
-    },
-    "/solved": async () => {
+    } else if (url === "/solved") {
       await page.close();
       await browser.close();
 
       console.timeEnd("test");
-      server.stop();
+      serverInstance.close();
 
       const publish = prompt("\npublish package to npm? (y/N)");
 
@@ -128,16 +130,19 @@ const server = Bun.serve({
         const publishAs = async (name) => {
           pkg.name = name;
           await fs.writeFile(pkgPath, `${JSON.stringify(pkg, null, 2)}\n`);
-          const proc = Bun.spawn({
-            cmd: ["bun", "publish", "--access", "public"],
-            cwd: "./src",
-            stdout: "inherit",
-            stderr: "inherit",
+          return new Promise((resolve, reject) => {
+            const proc = spawn("npm", ["publish", "--access", "public"], {
+              cwd: "./src",
+              stdio: "inherit",
+            });
+            proc.on("close", (code) => {
+              if (code !== 0) {
+                reject(new Error(`publish ${name} failed (exit ${code})`));
+              } else {
+                resolve();
+              }
+            });
           });
-          const code = await proc.exited;
-          if (code !== 0) {
-            throw new Error(`publish ${name} failed (exit ${code})`);
-          }
         };
 
         try {
@@ -148,9 +153,23 @@ const server = Bun.serve({
         }
       }
 
+      res.writeHead(200);
+      res.end("Test complete");
       process.exit(0);
-    },
-  },
+    } else {
+      res.writeHead(404);
+      res.end("Not found");
+    }
+  } catch (err) {
+    console.error("Server error:", err);
+    res.writeHead(500);
+    res.end("Internal server error");
+  }
+});
+
+serverInstance = server.listen(3007, () => {
+  console.log("Test server listening on http://localhost:3007/");
 });
 
 page.goto(`http://localhost:3007/`);
+
