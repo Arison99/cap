@@ -1,4 +1,5 @@
 import { execSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { minify } from "terser";
@@ -76,8 +77,7 @@ const doPublish = prompt("publish build? (y/N):").toLowerCase() === "y";
 if (!doPublish) {
   process.exit(0);
 }
-Bun.spawn({
-  cmd: ["bun", "publish", "--access", "public"],
+spawn("npm", ["publish", "--access", "public"], {
   cwd: "./src",
-  stdout: "inherit",
+  stdio: "inherit",
 });
