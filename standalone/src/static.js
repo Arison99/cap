@@ -1,4 +1,7 @@
 import path from "node:path";
+import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { Elysia } from "elysia";
 import { isDemoMode } from "./demo.js";
 
@@ -29,14 +32,15 @@ export const servePage = async (name, set) => {
   set.headers["cache-control"] = "no-cache";
   set.headers["x-content-type-options"] = "nosniff";
   if (!pages.has(name)) {
-    let html = await Bun.file(path.join(PUBLIC_ROOT, name)).text();
+    let html = await fs.readFile(path.join(PUBLIC_ROOT, name), "utf-8");
     for (const ref of new Set(
       html.match(/\.\/public\/[\w./@-]+\.(?:js|css)/g),
     )) {
-      const bytes = await Bun.file(path.resolve(ref)).arrayBuffer();
+      const bytes = await fs.readFile(path.resolve(ref));
+      const hash = createHash("sha256").update(bytes).digest("hex").slice(0, 8);
       html = html.replaceAll(
         `"${ref}"`,
-        `"${ref}?v=${Bun.hash(bytes).toString(36)}"`,
+        `"${ref}?v=${hash}"`,
       );
     }
     pages.set(name, html);
@@ -72,18 +76,30 @@ export const publicStatic = new Elysia().get(
       return { success: false, error: "Unauthorized" };
     }
 
-    const f = Bun.file(resolved);
-    if (!(await f.exists())) {
+    if (!existsSync(resolved)) {
       set.status = 404;
       return { success: false, error: "Not found" };
     }
 
-    set.headers["content-type"] = f.type || "application/octet-stream";
+    const content = await fs.readFile(resolved);
+    const ext = path.extname(resolved).toLowerCase();
+    const mimeTypes = {
+      ".js": "application/javascript",
+      ".css": "text/css",
+      ".html": "text/html",
+      ".json": "application/json",
+      ".svg": "image/svg+xml",
+      ".webp": "image/webp",
+      ".woff2": "font/woff2",
+      ".png": "image/png",
+      ".jpg": "image/jpeg",
+    };
+    set.headers["content-type"] = mimeTypes[ext] || "application/octet-stream";
     set.headers["cache-control"] = allowUnauthed
       ? "public, max-age=86400"
       : "private, max-age=3600";
     set.headers["x-content-type-options"] = "nosniff";
 
-    return f;
+    return content;
   },
 );
