@@ -4,6 +4,9 @@ import { db } from "./db.js";
 const REDIS_TIMEOUT_MS = 2_000;
 const REDIS_CHECK_REUSE_MS = 1_000;
 
+// Node.js compatible sleep utility
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
 let redisCheck = null;
 let redisCheckedAt = 0;
 
@@ -18,7 +21,7 @@ export const healthServer = new Elysia({ detail: { tags: ["Health"] } })
         redisCheckedAt = Date.now();
         redisCheck = Promise.race([
           db.send("PING", []).then((reply) => reply === "PONG"),
-          Bun.sleep(REDIS_TIMEOUT_MS).then(() => false),
+          sleep(REDIS_TIMEOUT_MS).then(() => false),
         ]).catch(() => false);
       }
       if (await redisCheck) return { status: "ok" };
