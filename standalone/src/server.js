@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import bcryptjs from "bcryptjs";
 import { Elysia, t } from "elysia";
 import { authBeforeHandle } from "./auth.js";
 import { invalidateBlockCache, invalidateKeyCache } from "./cap.js";
@@ -813,7 +814,7 @@ export const server = new Elysia({
         "name",
         name,
         "tokenHash",
-        await Bun.password.hash(token),
+        await bcryptjs.hash(token, 12),
         "created",
         String(Date.now()),
         ...(siteKeys.length ? ["siteKeys", JSON.stringify(siteKeys)] : []),
@@ -1073,7 +1074,7 @@ export const server = new Elysia({
       const pkg = await import("../package.json", { assert: { type: "json" } });
 
       return {
-        bun: Bun.version,
+        node: process.version,
         ver: pkg.default.version,
         demo: isDemoMode(),
       };
