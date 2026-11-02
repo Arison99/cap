@@ -1,19 +1,20 @@
 {
   "name": "widget",
   "private": true,
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
-    "test": "bun test test/unit.test.js && bun test test/e2e.test.js && bun test test/e2e-instrumentation.test.js && bun test test/e2e-regression.test.js && bun test test/e2e-worker.test.js && bun test test/e2e-hashwx.test.js",
-    "test:unit": "bun test test/unit.test.js",
-    "test:e2e": "bun test test/e2e.test.js && bun test test/e2e-instrumentation.test.js && bun test test/e2e-regression.test.js && bun test test/e2e-worker.test.js && bun test test/e2e-hashwx.test.js"
+    "test": "node --test test/unit.test.js && node --test test/e2e.test.js && node --test test/e2e-instrumentation.test.js && node --test test/e2e-regression.test.js && node --test test/e2e-worker.test.js && node --test test/e2e-hashwx.test.js",
+    "test:unit": "node --test test/unit.test.js",
+    "test:e2e": "node --test test/e2e.test.js && node --test test/e2e-instrumentation.test.js && node --test test/e2e-regression.test.js && node --test test/e2e-worker.test.js && node --test test/e2e-hashwx.test.js"
   },
   "dependencies": {
     "lightningcss": "^1.31.1",
     "playwright": "^1.52.0",
     "terser": "^5.43.1"
   },
-  "devDependencies": {
-    "@types/bun": "latest"
-  },
+  "devDependencies": {},
   "peerDependencies": {
     "typescript": "^5"
   }
