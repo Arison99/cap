@@ -4,12 +4,17 @@ import {
   statSync,
   unlinkSync,
   writeFileSync,
+  promises as fs,
 } from "node:fs";
-import { join } from "node:path";
+import { gunzipSync } from "node:zlib";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import maxmind from "maxmind";
 import { db } from "./db.js";
 
-const DATA_DIR = join(import.meta.dir, "..", "data");
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = dirname(__filename);
+const DATA_DIR = join(__dirname, "..", "data");
 const COUNTRY_PATH = join(DATA_DIR, "dbip-country.mmdb");
 const ASN_PATH = join(DATA_DIR, "dbip-asn.mmdb");
 
@@ -233,15 +238,15 @@ export async function downloadDB(mode, credentials) {
         offset += chunk.byteLength;
       }
 
-      const decompressed = Bun.gunzipSync(compressed);
+      const decompressed = gunzipSync(compressed);
 
       if (file.isTarGz) {
         const mmdb = extractMMDBFromTar(decompressed);
         if (!mmdb)
           throw new Error(`No .mmdb file found in ${file.name} tar archive`);
-        await Bun.write(file.path, mmdb);
+        await fs.writeFile(file.path, mmdb);
       } else {
-        await Bun.write(file.path, decompressed);
+        await fs.writeFile(file.path, decompressed);
       }
     }
 
