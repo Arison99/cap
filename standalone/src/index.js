@@ -1,6 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { cors } from "@elysiajs/cors";
 import { swagger } from "@elysiajs/swagger";
 import { Elysia } from "elysia";
+import { node } from "@elysiajs/node";
 import { assetsServer } from "./assets.js";
 import { auth } from "./auth.js";
 import { capServer } from "./cap.js";
@@ -26,10 +28,7 @@ const serverHostname = process.env.SERVER_HOSTNAME || "0.0.0.0";
 const SHUTDOWN_TIMEOUT_MS = 8_000;
 
 const app = new Elysia({
-  serve: {
-    port: serverPort,
-    hostname: serverHostname,
-  },
+  adapter: node(),
 })
   .use(
     swagger({
@@ -107,7 +106,7 @@ const app = new Elysia({
       };
     }
 
-    const errorId = Bun.randomUUIDv7().split("-").pop();
+    const errorId = randomUUID().split("-").pop();
 
     if (process.env.DISABLE_ERROR_LOGGING !== "true") {
       console.error(
@@ -116,7 +115,7 @@ const app = new Elysia({
           timestamp: new Date().toISOString(),
           error: serializeError(error),
           env: {
-            bun: process.versions.bun,
+            node: process.version,
             platform: process.platform,
             mem: process.memoryUsage(),
           },
@@ -163,7 +162,7 @@ const app = new Elysia({
   .use(assetsServer)
   .use(capServer)
   .use(siteverifyServer)
-  .listen(serverPort);
+  .listen({ port: serverPort, hostname: serverHostname });
 
 console.log(`🧢 Cap running on http://${serverHostname}:${serverPort}`);
 
