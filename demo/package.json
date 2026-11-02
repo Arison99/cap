@@ -1,13 +1,16 @@
 {
   "name": "cap-demo",
   "description": "Cap demo",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "license": "Apache-2.0",
   "author": "tiago.zip",
   "type": "module",
   "main": "index.js",
   "scripts": {
-    "start": "bun run index.js",
-    "dev": "bun run --watch index.js",
+    "start": "node index.js",
+    "dev": "node --watch index.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "dependencies": {
