@@ -1,4 +1,5 @@
 import { createHash, timingSafeEqual } from "node:crypto";
+import bcryptjs from "bcryptjs";
 
 const PREFIX = "sha256:";
 
@@ -23,6 +24,6 @@ export async function verifySecret(secret, stored) {
   }
 
   // Legacy argon2/bcrypt hashes
-  const valid = await Bun.password.verify(secret, stored);
+  const valid = await bcryptjs.compare(secret, stored);
   return { valid, legacy: valid };
 }
