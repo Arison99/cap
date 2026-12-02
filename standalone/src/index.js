@@ -11,7 +11,9 @@ import { isDemoMode } from "./demo.js";
 import { healthServer } from "./health.js";
 import { loadIPDB } from "./ipdb.js";
 import { loadRswKeypair, startRswRefresh } from "./rsw-store.js";
+import { initializeDatabase, closeDatabase } from "./pg.js";
 import { server } from "./server.js";
+import { createInternalV1API } from "./internal-v1.js";
 import {
   checkCorsOrigin,
   loadCorsDefault,
@@ -148,16 +150,25 @@ const app = new Elysia({
   )
   .use(publicStatic)
   .use(healthServer)
-  .get("/", ({ cookie, set }) =>
-    servePage(
+  .get("/", async ({ cookie, set }) => {
+    const html = await servePage(
       isDemoMode() || cookie.cap_authed?.value === "yes"
         ? "index.html"
         : "login.html",
       set,
-    ),
-  )
+    );
+    return new Response(html, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "cache-control": "no-cache",
+        "x-content-type-options": "nosniff",
+      },
+    });
+  })
   .use(auth)
   .use(server)
+  .use(createInternalV1API())
   .use(shareServer)
   .use(assetsServer)
   .use(capServer)
@@ -176,11 +187,24 @@ for (const signal of ["SIGTERM", "SIGINT"]) {
       console.error("🧢 requests still running after 8 s, exiting anyway");
       process.exit(1);
     }, SHUTDOWN_TIMEOUT_MS).unref();
-    await app.stop();
-    db.close();
+    try {
+      await app.stop();
+    } catch (err) {
+      console.log(`🧢 shutdown error (ignored): ${err.message}`);
+    }
     process.exit(0);
   });
 }
+
+// Initialize database
+initializeDatabase().catch((e) => {
+  console.error("[cap] Database initialization failed:", e.message);
+  if (process.env.DATABASE_URL) {
+    // Only fail if DATABASE_URL is explicitly set
+    process.exit(1);
+  }
+  console.warn("[cap] Continuing without PostgreSQL (ephemeral mode only)");
+});
 
 await loadHeaders();
 await loadRatelimit();

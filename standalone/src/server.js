@@ -12,6 +12,11 @@ import {
   isDemoMode,
 } from "./demo.js";
 import {
+  SiteKeyRepository,
+  ApiKeyRepository,
+  SettingsRepository,
+} from "./repository.js";
+import {
   deleteDB,
   downloadDB,
   getDownloadProgress,
@@ -115,56 +120,49 @@ export const server = new Elysia({
       const currentStart = now - day;
       const previousStart = now - 2 * day;
 
-      const siteKeys = (await db.smembers("keys")).filter(
-        (sk) => !scope?.siteKeys || scope.siteKeys.includes(sk),
-      );
-      const keys = await Promise.all(
-        siteKeys.map(async (sk) => {
-          const fields = await db.hmget(`key:${sk}`, [
-            "name",
-            "config",
-            "created",
-          ]);
-          return {
-            siteKey: sk,
-            name: fields[0],
-            config: fields[1],
-            created: Number(fields[2]),
-          };
-        }),
-      );
-      keys.sort((a, b) => b.created - a.created);
+      try {
+        const keys = await SiteKeyRepository.getAll();
+        
+        // Filter by scope if needed
+        const filteredKeys = keys.filter(
+          (k) => !scope?.siteKeys || scope.siteKeys.includes(k.siteKey),
+        );
 
-      return await Promise.all(
-        keys.map(async (key) => {
-          const data = await hgetall(`metrics:verified:${key.siteKey}`);
-          const current = sumSolutions(data, currentStart);
-          const previous = sumSolutions(data, previousStart, currentStart);
+        return await Promise.all(
+          filteredKeys.map(async (key) => {
+            const data = await hgetall(`metrics:verified:${key.siteKey}`);
+            const current = sumSolutions(data, currentStart);
+            const previous = sumSolutions(data, previousStart, currentStart);
 
-          let change = 0;
-          let direction = "";
+            let change = 0;
+            let direction = "";
 
-          if (previous > 0) {
-            change = ((current - previous) / previous) * 100;
-            direction =
-              current > previous ? "up" : current < previous ? "down" : "";
-          } else if (current > 0) {
-            change = 100;
-            direction = "up";
-          }
+            if (previous > 0) {
+              change = ((current - previous) / previous) * 100;
+              direction =
+                current > previous ? "up" : current < previous ? "down" : "";
+            } else if (current > 0) {
+              change = 100;
+              direction = "up";
+            }
 
-          return {
-            siteKey: key.siteKey,
-            name: key.name,
-            created: key.created,
-            solvesLast24h: current,
-            difference: {
-              value: change.toFixed(2),
-              direction,
-            },
-          };
-        }),
-      );
+            return {
+              siteKey: key.siteKey,
+              name: key.name,
+              created: new Date(key.createdAt).getTime(),
+              solvesLast24h: current,
+              difference: {
+                value: change.toFixed(2),
+                direction,
+              },
+            };
+          }),
+        );
+      } catch (err) {
+        console.error("[cap] GET /keys error:", err.message);
+        // Fallback to empty list on error
+        return [];
+      }
     },
     {
       detail: {
@@ -202,30 +200,37 @@ export const server = new Elysia({
         config.corsOrigins = body.corsOrigins;
       }
 
-      await db.hmset(`key:${siteKey}`, [
-        "name",
-        body?.name || siteKey,
-        "secretHash",
-        hashSecret(secretKey),
-        "jwtSecret",
-        jwtSecret,
-        "config",
-        JSON.stringify(config),
-        "created",
-        String(Date.now()),
-      ]);
-      await db.sadd("keys", siteKey);
-
-      if (config.protocol === "rsw") {
-        ensureRswKeypair().catch((e) =>
-          console.warn("[cap] RSW keypair generation:", e.message),
+      try {
+        await SiteKeyRepository.create(
+          siteKey,
+          config,
+          jwtSecret,
+          body?.name || siteKey
         );
-      }
 
-      return {
-        siteKey,
-        secretKey,
-      };
+        // Still write secret hash to Redis for auth validation
+        await db.hset(`key:${siteKey}`, "secretHash", hashSecret(secretKey));
+
+        if (config.protocol === "rsw") {
+          ensureRswKeypair().catch((e) =>
+            console.warn("[cap] RSW keypair generation:", e.message),
+          );
+        }
+
+        return {
+          siteKey,
+          secretKey,
+        };
+      } catch (err) {
+        console.error("[cap] POST /keys error:", err.message);
+        throw {
+          status: 500,
+          value: {
+            success: false,
+            error: "Failed to create site key",
+          },
+        };
+      }
     },
     {
       body: t.Object({
@@ -260,34 +265,28 @@ export const server = new Elysia({
       }
 
       const sk = params.siteKey;
-      const keyFields = await db.hmget(`key:${sk}`, [
-        "name",
-        "config",
-        "created",
-      ]);
-
-      if (!keyFields[0]) {
-        return { success: false, error: "Key not found" };
-      }
-
-      const key = {
-        siteKey: sk,
-        name: keyFields[0],
-        config: keyFields[1],
-        created: Number(keyFields[2]),
-      };
-
       const chartDuration = query.chartDuration || "today";
 
-      return {
-        key: {
-          siteKey: key.siteKey,
-          name: key.name,
-          created: key.created,
-          config: JSON.parse(key.config),
-        },
-        ...(await keyStats(sk, chartDuration)),
-      };
+      try {
+        const key = await SiteKeyRepository.getByKey(sk);
+
+        if (!key) {
+          return { success: false, error: "Key not found" };
+        }
+
+        return {
+          key: {
+            siteKey: key.siteKey,
+            name: key.name,
+            created: new Date(key.createdAt).getTime(),
+            config: key.config,
+          },
+          ...(await keyStats(sk, chartDuration)),
+        };
+      } catch (err) {
+        console.error("[cap] GET /keys/:siteKey error:", err.message);
+        return { success: false, error: "Failed to retrieve key" };
+      }
     },
     {
       params: t.Object({
@@ -313,91 +312,92 @@ export const server = new Elysia({
   .put(
     "/keys/:siteKey/config",
     async ({ params, body }) => {
-      const configStr = await db.hget(`key:${params.siteKey}`, "config");
+      try {
+        const key = await SiteKeyRepository.getByKey(params.siteKey);
 
-      if (!configStr) {
-        return { success: false, error: "Key not found" };
+        if (!key) {
+          return { success: false, error: "Key not found" };
+        }
+
+        const existingConfig = key.config;
+        const {
+          name,
+          difficulty,
+          challengeCount,
+          instrumentation,
+          obfuscationLevel,
+          blockAutomatedBrowsers,
+          ratelimitMax,
+          ratelimitDuration,
+          corsOrigins,
+          blockNonBrowserUA,
+          requiredHeaders,
+          rsw,
+          rswT,
+          protocol,
+          hashwxDifficulty,
+        } = body;
+
+        const config = {
+          ...keyDefaults,
+          ...existingConfig,
+          name: name ?? existingConfig.name,
+          difficulty: difficulty ?? existingConfig.difficulty,
+          challengeCount: challengeCount ?? existingConfig.challengeCount,
+          saltSize: 32,
+          instrumentation:
+            instrumentation ?? existingConfig.instrumentation ?? false,
+          obfuscationLevel:
+            obfuscationLevel ?? existingConfig.obfuscationLevel ?? 3,
+          blockAutomatedBrowsers:
+            blockAutomatedBrowsers ??
+            existingConfig.blockAutomatedBrowsers ??
+            false,
+          ratelimitMax:
+            ratelimitMax !== undefined
+              ? ratelimitMax
+              : (existingConfig.ratelimitMax ?? null),
+          ratelimitDuration:
+            ratelimitDuration !== undefined
+              ? ratelimitDuration
+              : (existingConfig.ratelimitDuration ?? null),
+          corsOrigins:
+            corsOrigins !== undefined
+              ? corsOrigins
+              : (existingConfig.corsOrigins ?? null),
+          blockNonBrowserUA:
+            blockNonBrowserUA !== undefined
+              ? blockNonBrowserUA
+              : (existingConfig.blockNonBrowserUA ?? null),
+          requiredHeaders:
+            requiredHeaders !== undefined
+              ? requiredHeaders
+              : (existingConfig.requiredHeaders ?? null),
+          rsw: rsw ?? existingConfig.rsw ?? false,
+          rswT: rswT ?? existingConfig.rswT ?? keyDefaults.rswT,
+          protocol:
+            protocol ??
+            existingConfig.protocol ??
+            ((rsw ?? existingConfig.rsw) ? "rsw" : "sha256-pow"),
+          hashwxDifficulty:
+            hashwxDifficulty ??
+            existingConfig.hashwxDifficulty ??
+            keyDefaults.hashwxDifficulty,
+        };
+
+        await SiteKeyRepository.update(params.siteKey, {
+          config,
+          name: config.name || key.name,
+        });
+
+        invalidateCorsCache(params.siteKey);
+        invalidateKeyCache(params.siteKey);
+
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] PUT /keys/:siteKey/config error:", err.message);
+        return { success: false, error: "Failed to update key config" };
       }
-
-      const existingConfig = JSON.parse(configStr);
-      const {
-        name,
-        difficulty,
-        challengeCount,
-        instrumentation,
-        obfuscationLevel,
-        blockAutomatedBrowsers,
-        ratelimitMax,
-        ratelimitDuration,
-        corsOrigins,
-        blockNonBrowserUA,
-        requiredHeaders,
-        rsw,
-        rswT,
-        protocol,
-        hashwxDifficulty,
-      } = body;
-
-      const config = {
-        ...keyDefaults,
-        ...existingConfig,
-        name: name ?? existingConfig.name,
-        difficulty: difficulty ?? existingConfig.difficulty,
-        challengeCount: challengeCount ?? existingConfig.challengeCount,
-        saltSize: 32,
-        instrumentation:
-          instrumentation ?? existingConfig.instrumentation ?? false,
-        obfuscationLevel:
-          obfuscationLevel ?? existingConfig.obfuscationLevel ?? 3,
-        blockAutomatedBrowsers:
-          blockAutomatedBrowsers ??
-          existingConfig.blockAutomatedBrowsers ??
-          false,
-        ratelimitMax:
-          ratelimitMax !== undefined
-            ? ratelimitMax
-            : (existingConfig.ratelimitMax ?? null),
-        ratelimitDuration:
-          ratelimitDuration !== undefined
-            ? ratelimitDuration
-            : (existingConfig.ratelimitDuration ?? null),
-        corsOrigins:
-          corsOrigins !== undefined
-            ? corsOrigins
-            : (existingConfig.corsOrigins ?? null),
-        blockNonBrowserUA:
-          blockNonBrowserUA !== undefined
-            ? blockNonBrowserUA
-            : (existingConfig.blockNonBrowserUA ?? null),
-        requiredHeaders:
-          requiredHeaders !== undefined
-            ? requiredHeaders
-            : (existingConfig.requiredHeaders ?? null),
-        rsw: rsw ?? existingConfig.rsw ?? false,
-        rswT: rswT ?? existingConfig.rswT ?? keyDefaults.rswT,
-        protocol:
-          protocol ??
-          existingConfig.protocol ??
-          ((rsw ?? existingConfig.rsw) ? "rsw" : "sha256-pow"),
-        hashwxDifficulty:
-          hashwxDifficulty ??
-          existingConfig.hashwxDifficulty ??
-          keyDefaults.hashwxDifficulty,
-      };
-
-      const currentName = await db.hget(`key:${params.siteKey}`, "name");
-
-      await db.hmset(`key:${params.siteKey}`, [
-        "name",
-        config.name || currentName,
-        "config",
-        JSON.stringify(config),
-      ]);
-
-      invalidateCorsCache(params.siteKey);
-      invalidateKeyCache(params.siteKey);
-
-      return { success: true };
     },
     {
       body: t.Object({
@@ -437,33 +437,29 @@ export const server = new Elysia({
   .delete(
     "/keys/:siteKey",
     async ({ params, set }) => {
-      const exists = await db.exists(`key:${params.siteKey}`);
+      try {
+        const key = await SiteKeyRepository.getByKey(params.siteKey);
 
-      if (!exists) {
-        set.status = 404;
-        return { success: false, error: "Key not found" };
+        if (!key) {
+          set.status = 404;
+          return { success: false, error: "Key not found" };
+        }
+
+        // Delete from PostgreSQL (soft delete handled by repository)
+        await SiteKeyRepository.delete(params.siteKey);
+
+        // Clean up shares
+        await deleteSharesForKey(params.siteKey);
+
+        invalidateBlockCache(params.siteKey);
+        invalidateKeyCache(params.siteKey);
+
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] DELETE /keys/:siteKey error:", err.message);
+        set.status = 500;
+        return { success: false, error: "Failed to delete key" };
       }
-
-      const sk = params.siteKey;
-      await Promise.all([
-        db.del(`key:${sk}`),
-        db.del(`metrics:verified:${sk}`),
-        db.del(`metrics:failed:${sk}`),
-        db.del(`metrics:ratelimited:${sk}`),
-        db.del(`metrics:latency_sum:${sk}`),
-        db.del(`metrics:latency_count:${sk}`),
-        db.del(`metrics:country:${sk}`),
-        db.del(`metrics:asn:${sk}`),
-        db.del(`metrics:platform:${sk}`),
-        db.del(`metrics:os:${sk}`),
-        db.del(`blocked:${sk}`),
-        db.srem("keys", sk),
-        deleteSharesForKey(sk),
-      ]);
-      invalidateBlockCache(params.siteKey);
-      invalidateKeyCache(params.siteKey);
-
-      return { success: true };
     },
     {
       params: t.Object({
@@ -477,26 +473,29 @@ export const server = new Elysia({
   .post(
     "/keys/:siteKey/rotate-secret",
     async ({ params }) => {
-      const exists = await db.exists(`key:${params.siteKey}`);
+      try {
+        const key = await SiteKeyRepository.getByKey(params.siteKey);
 
-      if (!exists) {
-        return { success: false, error: "Key not found" };
+        if (!key) {
+          return { success: false, error: "Key not found" };
+        }
+
+        const newSecretKey = `sk-${randomBytes(32)
+          .toString("base64")
+          .replace(/\+/g, "")
+          .replace(/\//g, "")
+          .replace(/=+$/, "")}`;
+
+        // Store secret hash in Redis for auth validation
+        await db.hset(`key:${params.siteKey}`, "secretHash", hashSecret(newSecretKey));
+
+        return {
+          secretKey: newSecretKey,
+        };
+      } catch (err) {
+        console.error("[cap] POST /keys/:siteKey/rotate-secret error:", err.message);
+        return { success: false, error: "Failed to rotate secret" };
       }
-
-      const newSecretKey = `sk-${randomBytes(32)
-        .toString("base64")
-        .replace(/\+/g, "")
-        .replace(/\//g, "")
-        .replace(/=+$/, "")}`;
-
-      await db.hmset(`key:${params.siteKey}`, [
-        "secretHash",
-        hashSecret(newSecretKey),
-      ]);
-
-      return {
-        secretKey: newSecretKey,
-      };
     },
     {
       params: t.Object({
@@ -537,11 +536,19 @@ export const server = new Elysia({
     "/keys/:siteKey/shares",
     async ({ params, set }) => {
       if (isDemoMode()) return [];
-      if (!(await db.exists(`key:${params.siteKey}`))) {
-        set.status = 404;
-        return { success: false, error: "Key not found" };
+      
+      try {
+        const key = await SiteKeyRepository.getByKey(params.siteKey);
+        if (!key) {
+          set.status = 404;
+          return { success: false, error: "Key not found" };
+        }
+        return listShares(params.siteKey);
+      } catch (err) {
+        console.error("[cap] GET /keys/:siteKey/shares error:", err.message);
+        set.status = 500;
+        return { success: false, error: "Failed to retrieve shares" };
       }
-      return listShares(params.siteKey);
     },
     {
       params: t.Object({ siteKey: t.String() }),
@@ -551,11 +558,18 @@ export const server = new Elysia({
   .post(
     "/keys/:siteKey/shares",
     async ({ params, body, set }) => {
-      if (!(await db.exists(`key:${params.siteKey}`))) {
-        set.status = 404;
-        return { success: false, error: "Key not found" };
+      try {
+        const key = await SiteKeyRepository.getByKey(params.siteKey);
+        if (!key) {
+          set.status = 404;
+          return { success: false, error: "Key not found" };
+        }
+        return createShare(params.siteKey, body);
+      } catch (err) {
+        console.error("[cap] POST /keys/:siteKey/shares error:", err.message);
+        set.status = 500;
+        return { success: false, error: "Failed to create share" };
       }
-      return createShare(params.siteKey, body);
     },
     {
       params: t.Object({ siteKey: t.String() }),
@@ -584,39 +598,45 @@ export const server = new Elysia({
     "/keys/:siteKey/block-ip",
     async ({ params, body, set }) => {
       const sk = params.siteKey;
-      const exists = await db.exists(`key:${sk}`);
-      if (!exists) {
-        set.status = 404;
-        return { success: false, error: "Key not found" };
+      try {
+        const key = await SiteKeyRepository.getByKey(sk);
+        if (!key) {
+          set.status = 404;
+          return { success: false, error: "Key not found" };
+        }
+
+        const type = body.type || "ip";
+        let key_name;
+        if (type === "ip") {
+          key_name = body.ip || body.value;
+        } else if (type === "cidr") {
+          key_name = `cidr:${body.value}`;
+        } else if (type === "asn") {
+          key_name = `asn:${body.value}`;
+        } else if (type === "country") {
+          key_name = `country:${body.value}`;
+        } else {
+          set.status = 400;
+          return { success: false, error: "Invalid block type" };
+        }
+
+        if (!key_name) {
+          set.status = 400;
+          return { success: false, error: "Missing value" };
+        }
+
+        const duration = body.duration || 0;
+        const expires =
+          duration === 0 ? "0" : String(Date.now() + duration * 1000);
+        await db.send("HSET", [`blocked:${sk}`, key_name, expires]);
+        invalidateBlockCache(sk);
+
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] POST /keys/:siteKey/block-ip error:", err.message);
+        set.status = 500;
+        return { success: false, error: "Failed to block IP" };
       }
-
-      const type = body.type || "ip";
-      let key;
-      if (type === "ip") {
-        key = body.ip || body.value;
-      } else if (type === "cidr") {
-        key = `cidr:${body.value}`;
-      } else if (type === "asn") {
-        key = `asn:${body.value}`;
-      } else if (type === "country") {
-        key = `country:${body.value}`;
-      } else {
-        set.status = 400;
-        return { success: false, error: "Invalid block type" };
-      }
-
-      if (!key) {
-        set.status = 400;
-        return { success: false, error: "Missing value" };
-      }
-
-      const duration = body.duration || 0;
-      const expires =
-        duration === 0 ? "0" : String(Date.now() + duration * 1000);
-      await db.send("HSET", [`blocked:${sk}`, key, expires]);
-      invalidateBlockCache(sk);
-
-      return { success: true };
     },
     {
       params: t.Object({ siteKey: t.String() }),
@@ -633,34 +653,40 @@ export const server = new Elysia({
     "/keys/:siteKey/unblock-ip",
     async ({ params, body, set }) => {
       const sk = params.siteKey;
-      const exists = await db.exists(`key:${sk}`);
-      if (!exists) {
-        set.status = 404;
-        return { success: false, error: "Key not found" };
-      }
+      try {
+        const key = await SiteKeyRepository.getByKey(sk);
+        if (!key) {
+          set.status = 404;
+          return { success: false, error: "Key not found" };
+        }
 
-      const type = body.type || "ip";
-      let key;
-      if (type === "ip") {
-        key = body.ip || body.value;
-      } else if (type === "cidr") {
-        key = `cidr:${body.value}`;
-      } else if (type === "asn") {
-        key = `asn:${body.value}`;
-      } else if (type === "country") {
-        key = `country:${body.value}`;
-      } else {
-        key = body.ip;
-      }
+        const type = body.type || "ip";
+        let blockKey;
+        if (type === "ip") {
+          blockKey = body.ip || body.value;
+        } else if (type === "cidr") {
+          blockKey = `cidr:${body.value}`;
+        } else if (type === "asn") {
+          blockKey = `asn:${body.value}`;
+        } else if (type === "country") {
+          blockKey = `country:${body.value}`;
+        } else {
+          blockKey = body.ip;
+        }
 
-      if (!key) {
-        set.status = 400;
-        return { success: false, error: "Missing value" };
-      }
+        if (!blockKey) {
+          set.status = 400;
+          return { success: false, error: "Missing value" };
+        }
 
-      await db.send("HDEL", [`blocked:${sk}`, key]);
-      invalidateBlockCache(sk);
-      return { success: true };
+        await db.send("HDEL", [`blocked:${sk}`, blockKey]);
+        invalidateBlockCache(sk);
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] POST /keys/:siteKey/unblock-ip error:", err.message);
+        set.status = 500;
+        return { success: false, error: "Failed to unblock IP" };
+      }
     },
     {
       params: t.Object({ siteKey: t.String() }),
@@ -755,34 +781,20 @@ export const server = new Elysia({
   .get(
     "/settings/apikeys",
     async () => {
-      const ids = await db.smembers("apikeys");
-      const apikeys = await Promise.all(
-        ids.map(async (id) => {
-          const fields = await db.hmget(`apikey:${id}`, [
-            "name",
-            "created",
-            "siteKeys",
-            "readonly",
-          ]);
-          return {
-            id,
-            name: fields[0],
-            created: Number(fields[1]),
-            siteKeys: fields[2] ? JSON.parse(fields[2]) : null,
-            readonly: fields[3] === "true",
-          };
-        }),
-      );
-
-      return apikeys
-        .sort((a, b) => b.created - a.created)
-        .map((key) => ({
+      try {
+        const apikeys = await ApiKeyRepository.getAll();
+        
+        return apikeys.map((key) => ({
           name: key.name,
           id: key.id,
           created: new Date(key.created).toISOString(),
           siteKeys: key.siteKeys,
           readonly: key.readonly,
         }));
+      } catch (err) {
+        console.error("[cap] GET /settings/apikeys error:", err.message);
+        return [];
+      }
     },
     {
       detail: {
@@ -793,38 +805,52 @@ export const server = new Elysia({
   .post(
     "/settings/apikeys",
     async ({ body, set }) => {
-      const siteKeys = [...new Set(body.siteKeys || [])];
-      for (const sk of siteKeys) {
-        if (!(await db.exists(`key:${sk}`))) {
-          set.status = 400;
-          return { success: false, error: `Unknown site key: ${sk}` };
+      try {
+        const siteKeys = [...new Set(body.siteKeys || [])];
+        
+        // Validate all site keys exist in PostgreSQL
+        for (const sk of siteKeys) {
+          const existingKey = await SiteKeyRepository.getByKey(sk);
+          if (!existingKey) {
+            set.status = 400;
+            return { success: false, error: `Unknown site key: ${sk}` };
+          }
         }
+
+        const id = randomBytes(16).toString("hex");
+        const token = randomBytes(32)
+          .toString("base64")
+          .replace(/\+/g, "")
+          .replace(/\//g, "")
+          .replace(/=+$/, "");
+
+        const tokenHash = await bcryptjs.hash(token, 12);
+        const name = body.name;
+
+        // Store in PostgreSQL
+        await ApiKeyRepository.create(id, token, tokenHash, name, siteKeys, body.readonly);
+        
+        // Also store in Redis for auth validation (backward compatibility)
+        await db.hmset(`apikey:${id}`, [
+          "name",
+          name,
+          "tokenHash",
+          tokenHash,
+          "created",
+          String(Date.now()),
+          ...(siteKeys.length ? ["siteKeys", JSON.stringify(siteKeys)] : []),
+          ...(body.readonly ? ["readonly", "true"] : []),
+        ]);
+        await db.sadd("apikeys", id);
+
+        return {
+          apiKey: `${id}_${token}`,
+        };
+      } catch (err) {
+        console.error("[cap] POST /settings/apikeys error:", err.message);
+        set.status = 500;
+        return { success: false, error: "Failed to create API key" };
       }
-
-      const id = randomBytes(16).toString("hex");
-      const token = randomBytes(32)
-        .toString("base64")
-        .replace(/\+/g, "")
-        .replace(/\//g, "")
-        .replace(/=+$/, "");
-
-      const name = body.name;
-
-      await db.hmset(`apikey:${id}`, [
-        "name",
-        name,
-        "tokenHash",
-        await bcryptjs.hash(token, 12),
-        "created",
-        String(Date.now()),
-        ...(siteKeys.length ? ["siteKeys", JSON.stringify(siteKeys)] : []),
-        ...(body.readonly ? ["readonly", "true"] : []),
-      ]);
-      await db.sadd("apikeys", id);
-
-      return {
-        apiKey: `${id}_${token}`,
-      };
     },
     {
       body: t.Object({
@@ -840,17 +866,27 @@ export const server = new Elysia({
   .delete(
     "/settings/apikeys/:id",
     async ({ params, set }) => {
-      const exists = await db.exists(`apikey:${params.id}`);
+      try {
+        const existingKey = await ApiKeyRepository.getById(params.id);
 
-      if (!exists) {
-        set.status = 404;
-        return { success: false, error: "API key not found" };
+        if (!existingKey) {
+          set.status = 404;
+          return { success: false, error: "API key not found" };
+        }
+
+        // Delete from PostgreSQL
+        await ApiKeyRepository.delete(params.id);
+        
+        // Also delete from Redis (backward compatibility)
+        await db.del(`apikey:${params.id}`);
+        await db.srem("apikeys", params.id);
+
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] DELETE /settings/apikeys error:", err.message);
+        set.status = 500;
+        return { success: false, error: "Failed to delete API key" };
       }
-
-      await db.del(`apikey:${params.id}`);
-      await db.srem("apikeys", params.id);
-
-      return { success: true };
     },
     {
       params: t.Object({
@@ -864,10 +900,10 @@ export const server = new Elysia({
   .get(
     "/settings/headers",
     async () => {
-      const raw = await db.get("settings:headers");
-      if (!raw) return { ipHeader: "", countryHeader: "", asnHeader: "" };
       try {
-        return JSON.parse(raw);
+        const settings = await SettingsRepository.get("headers");
+        if (!settings) return { ipHeader: "", countryHeader: "", asnHeader: "" };
+        return settings;
       } catch {
         return { ipHeader: "", countryHeader: "", asnHeader: "" };
       }
@@ -877,14 +913,19 @@ export const server = new Elysia({
   .put(
     "/settings/headers",
     async ({ body }) => {
-      const newSettings = {
-        ipHeader: body.ipHeader || "",
-        countryHeader: body.countryHeader || "",
-        asnHeader: body.asnHeader || "",
-      };
-      await db.set("settings:headers", JSON.stringify(newSettings));
-      setHeaders(newSettings);
-      return { success: true };
+      try {
+        const newSettings = {
+          ipHeader: body.ipHeader || "",
+          countryHeader: body.countryHeader || "",
+          asnHeader: body.asnHeader || "",
+        };
+        await SettingsRepository.set("headers", newSettings);
+        setHeaders(newSettings);
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] PUT /settings/headers error:", err.message);
+        return { success: false, error: "Failed to update headers settings" };
+      }
     },
     {
       body: t.Object({
@@ -898,10 +939,10 @@ export const server = new Elysia({
   .get(
     "/settings/ratelimit",
     async () => {
-      const raw = await db.get("settings:ratelimit");
-      if (!raw) return { max: 30, duration: 5000 };
       try {
-        return JSON.parse(raw);
+        const settings = await SettingsRepository.get("ratelimit");
+        if (!settings) return { max: 30, duration: 5000 };
+        return settings;
       } catch {
         return { max: 30, duration: 5000 };
       }
@@ -911,13 +952,18 @@ export const server = new Elysia({
   .put(
     "/settings/ratelimit",
     async ({ body }) => {
-      const newSettings = {
-        max: body.max ?? 30,
-        duration: body.duration ?? 5000,
-      };
-      await db.set("settings:ratelimit", JSON.stringify(newSettings));
-      setRatelimit(newSettings);
-      return { success: true };
+      try {
+        const newSettings = {
+          max: body.max ?? 30,
+          duration: body.duration ?? 5000,
+        };
+        await SettingsRepository.set("ratelimit", newSettings);
+        setRatelimit(newSettings);
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] PUT /settings/ratelimit error:", err.message);
+        return { success: false, error: "Failed to update ratelimit settings" };
+      }
     },
     {
       body: t.Object({
@@ -930,10 +976,10 @@ export const server = new Elysia({
   .get(
     "/settings/cors",
     async () => {
-      const raw = await db.get("settings:cors");
-      if (!raw) return { origins: null };
       try {
-        return JSON.parse(raw);
+        const settings = await SettingsRepository.get("cors");
+        if (!settings) return { origins: null };
+        return settings;
       } catch {
         return { origins: null };
       }
@@ -943,13 +989,18 @@ export const server = new Elysia({
   .put(
     "/settings/cors",
     async ({ body }) => {
-      const newSettings = {
-        origins: body.origins ?? null,
-      };
-      await db.set("settings:cors", JSON.stringify(newSettings));
-      setCorsDefault(newSettings);
-      invalidateCorsCache();
-      return { success: true };
+      try {
+        const newSettings = {
+          origins: body.origins ?? null,
+        };
+        await SettingsRepository.set("cors", newSettings);
+        setCorsDefault(newSettings);
+        invalidateCorsCache();
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] PUT /settings/cors error:", err.message);
+        return { success: false, error: "Failed to update CORS settings" };
+      }
     },
     {
       body: t.Object({
@@ -961,10 +1012,10 @@ export const server = new Elysia({
   .get(
     "/settings/filtering",
     async () => {
-      const raw = await db.get("settings:filtering");
-      if (!raw) return { blockNonBrowserUA: false, requiredHeaders: [] };
       try {
-        return JSON.parse(raw);
+        const settings = await SettingsRepository.get("filtering");
+        if (!settings) return { blockNonBrowserUA: false, requiredHeaders: [] };
+        return settings;
       } catch {
         return { blockNonBrowserUA: false, requiredHeaders: [] };
       }
@@ -974,13 +1025,18 @@ export const server = new Elysia({
   .put(
     "/settings/filtering",
     async ({ body }) => {
-      const newSettings = {
-        blockNonBrowserUA: body.blockNonBrowserUA ?? false,
-        requiredHeaders: body.requiredHeaders ?? [],
-      };
-      await db.set("settings:filtering", JSON.stringify(newSettings));
-      setFiltering(newSettings);
-      return { success: true };
+      try {
+        const newSettings = {
+          blockNonBrowserUA: body.blockNonBrowserUA ?? false,
+          requiredHeaders: body.requiredHeaders ?? [],
+        };
+        await SettingsRepository.set("filtering", newSettings);
+        setFiltering(newSettings);
+        return { success: true };
+      } catch (err) {
+        console.error("[cap] PUT /settings/filtering error:", err.message);
+        return { success: false, error: "Failed to update filtering settings" };
+      }
     },
     {
       body: t.Object({
@@ -1071,7 +1127,7 @@ export const server = new Elysia({
   .get(
     "/about",
     async () => {
-      const pkg = await import("../package.json", { assert: { type: "json" } });
+      const pkg = await import("../package.json", { with: { type: "json" } });
 
       return {
         node: process.version,
